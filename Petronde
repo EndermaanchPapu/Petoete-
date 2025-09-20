@@ -1,0 +1,350 @@
+-- Delta Detector completo con auto server hop y embed (dinero incluido)
+local HttpService = game:GetService("HttpService")
+local CoreGui = game:GetService("CoreGui")
+local Workspace = game:GetService("Workspace")
+local Players = game:GetService("Players")
+local TeleportService = game:GetService("TeleportService")
+local UserInputService = game:GetService("UserInputService")
+
+local localPlayer = Players.LocalPlayer
+
+-- CONFIG
+local WEBHOOK_URL = "https://discord.com/api/webhooks/1419069378326036641/XGA3uoKIYCIyhg8xVUnYIrI9guNeWy_5DTGzZ4pnbc1SxnJsSkggEgIVlG39fEz1XUj4"
+local SAVE_FILE = "DetectNames.json"
+local PLACE_ID = 109983668079237
+local SERVER_LIST_LIMIT = 100
+local ROLE_ID = "1419077009996386386"
+local DETECT_DELAY = 4 -- NUEVO: espera antes de saltar server
+
+-- FUNCIONES DE ARCHIVO
+local function canFile()
+    return type(isfile)=="function" and type(readfile)=="function" and type(writefile)=="function"
+end
+
+local function saveNames(names)
+    if not canFile() then return false,"Archivo no soportado" end
+    local ok,err = pcall(function()
+        writefile(SAVE_FILE,HttpService:JSONEncode(names))
+    end)
+    return ok,err
+end
+
+local function loadNames()
+    if canFile() and isfile(SAVE_FILE) then
+        local ok,data = pcall(function() return HttpService:JSONDecode(readfile(SAVE_FILE)) end)
+        if ok and typeof(data)=="table" then return data end
+    end
+    return {}
+end
+
+-- Estado
+local namesToDetect = loadNames()
+local notifiedInstances = {}
+local autoServerHop = false
+
+-- Detectar dinero dentro del Brainrot
+local function getMoney(inst)
+    if not inst then return nil end
+    for _, child in ipairs(inst:GetDescendants()) do
+        if child:IsA("NumberValue") or child:IsA("IntValue") then
+            local nameLower = child.Name:lower()
+            if nameLower:find("money") or nameLower:find("cash") or nameLower:find("coins") then
+                return child.Value
+            end
+        end
+    end
+    return nil
+end
+
+-- Enviar webhook en embed
+local function sendWebhook(nameFound, money)
+    if WEBHOOK_URL=="" then return end
+    local playerCount = #Players:GetPlayers()
+    local jobId = game.JobId or "Desconocido"
+    local jobIdMobile = "`"..jobId.."`"
+    local jobIdPC = jobId
+    local joinScriptPC = string.format("game:GetService('TeleportService'):TeleportToPlaceInstance(%d,'%s',game.Players.LocalPlayer)",PLACE_ID,jobId)
+    local joinScriptIOS = string.format("game:GetService('TeleportService'):TeleportToPlaceInstance(%d,'%s',game.Players.LocalPlayer)",PLACE_ID,jobId) -- NUEVO
+    local moneyText = money and tostring(money) or "Desconocido"
+
+    local payload = {
+        content = "<@&"..ROLE_ID..">",
+        embeds = {{
+            title = "🧠 BRAINROT ENCONTRADO 🧠",
+            description = string.format(
+                "**Nombre del Brainrot:** %s\n**Personas en el servidor:** %d\n**Job ID Móvil:** %s\n**Job ID PC:** %s\n**JoinScript PC:** ```lua\n%s\n```\n**JoinScript iOS:** ```lua\n%s\n```\n**Dinero detectado:** %s",
+                nameFound, playerCount, jobIdMobile, jobIdPC, joinScriptPC, joinScriptIOS, moneyText
+            ),
+            color = 16711680
+        }}
+    }
+
+    local body = HttpService:JSONEncode(payload)
+    pcall(function()
+        if HttpService.RequestAsync then
+            HttpService:RequestAsync({
+                Url = WEBHOOK_URL,
+                Method = "POST",
+                Headers = {["Content-Type"]="application/json"},
+                Body = body
+            })
+        else
+            HttpService:PostAsync(WEBHOOK_URL, body, Enum.HttpContentType.ApplicationJson)
+        end
+    end)
+end
+
+-- Manejar instancia detectada
+local function handleDetected(inst, nameFound)
+    if notifiedInstances[inst] then return end
+    notifiedInstances[inst] = true
+    local money = getMoney(inst)
+    sendWebhook(nameFound, money)
+end
+
+-- Checar instancia (ignorar sonidos)
+local function checkInstance(inst)
+    if not inst or not inst:IsA("Instance") then return end
+    if inst:IsA("Sound") then return end
+    if notifiedInstances[inst] then return end
+    for _, target in ipairs(namesToDetect) do
+        if inst.Name == target then
+            handleDetected(inst, target)
+            break
+        end
+    end
+    pcall(function()
+        inst:GetPropertyChangedSignal("Name"):Connect(function()
+            if inst:IsA("Sound") or notifiedInstances[inst] then return end
+            for _, target in ipairs(namesToDetect) do
+                if inst.Name==target then
+                    handleDetected(inst,target)
+                    break
+                end
+            end
+        end)
+    end)
+end
+
+-- Conectar existentes y futuros
+for _,v in ipairs(Workspace:GetDescendants()) do
+    checkInstance(v)
+end
+Workspace.DescendantAdded:Connect(checkInstance)
+
+-- Función obtener lista de servidores
+local function getServerList()
+    local url=("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Asc&limit=%d"):format(PLACE_ID,SERVER_LIST_LIMIT)
+    local ok,res=pcall(function() return HttpService:GetAsync(url) end)
+    if not ok then return false,res end
+    local ok2,data=pcall(function() return HttpService:JSONDecode(res) end)
+    if not ok2 then return false,"JSON decode error" end
+    return true,data
+end
+
+-- Función teleport a servidor
+local function teleportToServer(targetId)
+    pcall(function()
+        TeleportService:TeleportToPlaceInstance(PLACE_ID,targetId,localPlayer)
+    end)
+end
+
+-- NUEVO: Server Hop automático con delay de 4 segundos
+spawn(function()
+    while wait(1) do
+        if autoServerHop then
+            status.Text="Buscando servidor..."
+            local ok,res=getServerList()
+            if ok and res.data then
+                local target
+                for _,s in ipairs(res.data) do
+                    if s.id~=game.JobId then target=s break end
+                end
+                if target then
+                    status.Text="Teleportando a "..target.id
+                    wait(DETECT_DELAY) -- espera antes de saltar
+                    teleportToServer(target.id)
+                else
+                    status.Text="No se encontró otro servidor"
+                    autoServerHop=false
+                    serverHopBtn.Text="Server Hop OFF"
+                end
+            else
+                status.Text="Error al obtener servidores"
+                autoServerHop=false
+                serverHopBtn.Text="Server Hop OFF"
+            end
+        end
+    end
+end)
+
+-- GUI
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name="DeltaDetectorGUI"
+screenGui.Parent=CoreGui
+screenGui.ResetOnSpawn=false
+
+local frame = Instance.new("Frame")
+frame.Size=UDim2.new(0,540,0,380)
+frame.Position=UDim2.new(0.5,-270,0.5,-190)
+frame.BackgroundColor3=Color3.fromRGB(28,28,28)
+frame.Parent=screenGui
+
+local title = Instance.new("TextLabel")
+title.Size=UDim2.new(1,0,0,36)
+title.BackgroundColor3=Color3.fromRGB(45,45,45)
+title.Text="Delta Detector"
+title.TextColor3=Color3.new(1,1,1)
+title.Font=Enum.Font.SourceSansBold
+title.TextSize=20
+title.Parent=frame
+
+-- Dragging
+local dragging=false
+local dragStart = Vector2.new(0,0)
+local startPos = UDim2.new()
+title.InputBegan:Connect(function(input)
+    if input.UserInputType==Enum.UserInputType.MouseButton1 or input.UserInputType==Enum.UserInputType.Touch then
+        dragging=true
+        dragStart=input.Position
+        startPos=frame.Position
+        input.Changed:Connect(function()
+            if input.UserInputState==Enum.UserInputState.End then dragging=false end
+        end)
+    end
+end)
+
+UserInputService.InputChanged:Connect(function(input)
+    if dragging and (input.UserInputType==Enum.UserInputType.MouseMovement or input.UserInputType==Enum.UserInputType.Touch) then
+        local delta = input.Position - dragStart
+        frame.Position = UDim2.new(startPos.X.Scale,startPos.X.Offset+delta.X,startPos.Y.Scale,startPos.Y.Offset+delta.Y)
+    end
+end)
+
+-- Controles GUI
+local inputBox = Instance.new("TextBox")
+inputBox.Size=UDim2.new(0,320,0,28)
+inputBox.Position=UDim2.new(0,12,0,56)
+inputBox.PlaceholderText="Escribe nombre a detectar"
+inputBox.Font=Enum.Font.SourceSans
+inputBox.TextSize=16
+inputBox.ClearTextOnFocus=false
+inputBox.Parent=frame
+
+local addButton = Instance.new("TextButton")
+addButton.Size=UDim2.new(0,92,0,28)
+addButton.Position=UDim2.new(0,340,0,56)
+addButton.Text="Agregar"
+addButton.Parent=frame
+
+local testWebhookBtn = Instance.new("TextButton")
+testWebhookBtn.Size=UDim2.new(0,180,0,28)
+testWebhookBtn.Position=UDim2.new(0,444,0,56)
+testWebhookBtn.Text="Probar Webhook"
+testWebhookBtn.Parent=frame
+
+local scroll = Instance.new("ScrollingFrame")
+scroll.Size=UDim2.new(0,516,0,220)
+scroll.Position=UDim2.new(0,12,0,92)
+scroll.CanvasSize=UDim2.new(0,0,0,0)
+scroll.ScrollBarThickness=6
+scroll.BackgroundTransparency=1
+scroll.Parent=frame
+
+local uiList = Instance.new("UIListLayout")
+uiList.Parent=scroll
+uiList.SortOrder=Enum.SortOrder.LayoutOrder
+uiList.Padding=UDim.new(0,6)
+
+local status = Instance.new("TextLabel")
+status.Size=UDim2.new(1,-24,0,36)
+status.Position=UDim2.new(0,12,0,322)
+status.BackgroundTransparency=1
+status.TextColor3=Color3.new(1,1,1)
+status.Font=Enum.Font.SourceSans
+status.TextSize=15
+status.Text="Listo"
+status.Parent=frame
+
+local serverHopBtn = Instance.new("TextButton")
+serverHopBtn.Size=UDim2.new(0,160,0,28)
+serverHopBtn.Position=UDim2.new(0,12,0,358)
+serverHopBtn.Text="Server Hop OFF"
+serverHopBtn.Parent=frame
+
+-- Refrescar lista y botones borrar
+local function refreshList()
+    for _,c in pairs(scroll:GetChildren()) do if c:IsA("Frame") then c:Destroy() end end
+    for _,name in ipairs(namesToDetect) do
+        local row=Instance.new("Frame")
+        row.Size=UDim2.new(1,-12,0,30)
+        row.BackgroundColor3=Color3.fromRGB(40,40,40)
+        row.Parent=scroll
+
+        local lbl=Instance.new("TextLabel")
+        lbl.Size=UDim2.new(1,-90,1,0)
+        lbl.Position=UDim2.new(0,8,0,0)
+        lbl.BackgroundTransparency=1
+        lbl.Text=name
+        lbl.TextColor3=Color3.new(1,1,1)
+        lbl.Font=Enum.Font.SourceSans
+        lbl.TextSize=16
+        lbl.TextXAlignment=Enum.TextXAlignment.Left
+        lbl.Parent=row
+
+        local delBtn=Instance.new("TextButton")
+        delBtn.Size=UDim2.new(0,68,0,22)
+        delBtn.Position=UDim2.new(1,-76,0,4)
+        delBtn.Text="Borrar"
+        delBtn.Parent=row
+
+        delBtn.MouseButton1Click:Connect(function()
+            for i,v in ipairs(namesToDetect) do
+                if v==name then table.remove(namesToDetect,i) break end
+            end
+            local ok,err=saveNames(namesToDetect)
+            status.Text=ok and "Nombre borrado" or "Error: "..tostring(err)
+            refreshList()
+        end)
+    end
+    uiList:GetPropertyChangedSignal("AbsoluteContentSize"):Wait()
+    scroll.CanvasSize=UDim2.new(0,0,0,uiList.AbsoluteContentSize.Y+6)
+end
+
+uiList:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function()
+    scroll.CanvasSize=UDim2.new(0,0,0,uiList.AbsoluteContentSize.Y+6)
+end)
+
+-- Agregar nombre
+addButton.MouseButton1Click:Connect(function()
+    local txt = tostring(inputBox.Text):gsub("^%s*(.-)%s*$","%1")
+    if txt~="" then
+        table.insert(namesToDetect,txt)
+        local ok,err=saveNames(namesToDetect)
+        status.Text = ok and "Nombre agregado" or "Error: "..tostring(err)
+        inputBox.Text=""
+        refreshList()
+    else
+        status.Text="Escribe un nombre primero"
+    end
+end)
+
+-- Probar webhook manual
+testWebhookBtn.MouseButton1Click:Connect(function()
+    sendWebhook("PRUEBA_MANUAL",123)
+    status.Text="Webhook de prueba enviado"
+end)
+
+-- Toggle botón Server Hop
+serverHopBtn.MouseButton1Click:Connect(function()
+    autoServerHop = not autoServerHop
+    serverHopBtn.Text = autoServerHop and "Server Hop ON" or "Server Hop OFF"
+    status.Text = autoServerHop and "Auto Server Hop activado" or "Auto Server Hop desactivado"
+end)
+
+-- Inicializar GUI
+refreshList()
+status.Text="Listo. Nombres cargados: "..tostring(#namesToDetect)
+if not canFile() then
+    status.Text="Atención: archivos no disponibles, los nombres NO se guardarán"
+end
